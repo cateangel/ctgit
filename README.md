@@ -1,4 +1,4 @@
-# ctgit (cmt)
+# ctgit
 
 Numbered git checkpoints, one counter per repository, numbering starts at 1. `cmt done` records a checkpoint and prints `cmt N`; `cmt back N` rolls back to it.
 
