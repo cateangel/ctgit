@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# cmt - numbered git checkpoints for rollback by number.
+# Every repo has its own counter and its own ledger, numbering starts at 1.
+#   cmt done <repo> <desc...>   - record a checkpoint, print "cmt N"
+#   cmt back <N> [repo]         - safety-commit current state, reset --hard to N
+#   cmt list [repo]             - checkpoints of the current/given repo (or all)
+#
+# Default state: ${XDG_STATE_HOME:-~/.local/state}/cmt/repos/<repo>/
+# Inside the repo:         CMT_STATE_IN_REPO=1 cmt ...  -> <repo>/.git/cmt/
+# Custom state root:       CMT_STATE_HOME=/path cmt ...
+set -u
+
+STATE_ROOT="${CMT_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/cmt}"
+# legacy shared ledgers (before per-repo split) - migrated once
+# so reinstalling does not reset numbering
+LEGACY_LEDGERS=(
+    "$HOME/.local/state/caelestia/cmt-ledger"
+    "$HOME/.local/state/cmt/ledger"
+)
+
+resolve() { realpath -m -- "$1"; }
+repo_key() { printf '%s' "${1#/}" | sed 's#/#__#g'; }
+
+state_dir() {
+    local repo="$1"
+    if [[ "${CMT_STATE_IN_REPO:-0}" == "1" ]]; then
+        printf '%s/.git/cmt' "$repo"
+    else
+        printf '%s/repos/%s' "$STATE_ROOT" "$(repo_key "$repo")"
+    fi
+}
+
+migrate_legacy() {
+    local repo="$1" d="$2" f
+    [[ "${CMT_STATE_IN_REPO:-0}" == "1" ]] && return 0
+    [[ -s "$d/ledger" ]] && return 0
+    for f in "${LEGACY_LEDGERS[@]}"; do
+        [[ -f "$f" ]] || continue
+        grep -F "|$repo|" "$f" >> "$d/ledger" 2>/dev/null || true
+    done
+    [[ -s "$d/ledger" ]] || return 0
+    awk -F'|' '!seen[$1]++' "$d/ledger" | sort -t'|' -k1,1n > "$d/ledger.mig"
+    mv "$d/ledger.mig" "$d/ledger"
+    awk -F'|' 'max<$1{max=$1} END{print max+0}' "$d/ledger" > "$d/counter"
+}
+
+ensure_state() {
+    local repo="$1" d
+    d="$(state_dir "$repo")"
+    mkdir -p "$d"
+    [[ -f "$d/counter" ]] || echo 0 > "$d/counter"
+    [[ -f "$d/ledger" ]] || : > "$d/ledger"
+    printf '%s\n' "$repo" > "$d/path"
+    migrate_legacy "$repo" "$d"
+    printf '%s' "$d"
+}
+
+next_num() {
+    local d="$1" n
+    n=$(cat "$d/counter")
+    n=$((n + 1))
+    echo "$n" > "$d/counter"
+    echo "$n"
+}
+
+current_repo() { git rev-parse --show-toplevel 2>/dev/null || true; }
+
+cmd_done() {
+    local repo desc d n hash
+    repo="$(resolve "${1:?usage: cmt done <repo> <desc>}")"; shift
+    desc="$*"
+    [[ -d "$repo/.git" ]] || { echo "not a git repo: $repo" >&2; return 1; }
+    d="$(ensure_state "$repo")"
+    git -C "$repo" add -A 2>/dev/null
+    n="$(next_num "$d")"
+    if [[ -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]]; then
+        git -C "$repo" -c user.name="cmt-checkpoint" -c user.email="cmt@localhost" \
+            commit -qm "cmt $n: $desc" 2>/dev/null || true
+    else
+        # clean tree - the checkpoint is still valid, it points at the current HEAD
+        git -C "$repo" -c user.name="cmt-checkpoint" -c user.email="cmt@localhost" \
+            commit -qm "cmt $n: $desc (no changes)" --allow-empty 2>/dev/null || true
+    fi
+    hash="$(git -C "$repo" rev-parse HEAD 2>/dev/null)"
+    printf '%s|%s|%s|%s|%s\n' "$n" "$(date '+%F %T')" "$repo" "$hash" "$desc" >> "$d/ledger"
+    echo "cmt $n"
+}
+
+find_line() {
+    local n="$1" repo="${2:-}" d line cand found=""
+    if [[ -n "$repo" ]]; then
+        repo="$(resolve "$repo")"
+        d="$(ensure_state "$repo")"
+        awk -F'|' -v n="$n" '$1==n' "$d/ledger" | tail -1
+        return 0
+    fi
+    local cwd_repo
+    cwd_repo="$(current_repo)"
+    if [[ -n "$cwd_repo" ]]; then
+        d="$(ensure_state "$cwd_repo")"
+        line="$(awk -F'|' -v n="$n" '$1==n' "$d/ledger" | tail -1)"
+        [[ -n "$line" ]] && { printf '%s\n' "$line"; return 0; }
+    fi
+    for cand in "$STATE_ROOT"/repos/*/ledger; do
+        [[ -f "$cand" ]] || continue
+        line="$(awk -F'|' -v n="$n" '$1==n' "$cand" | tail -1)"
+        [[ -n "$line" ]] || continue
+        if [[ -n "$found" && "$found" != "$line" ]]; then
+            echo "checkpoint $n exists in multiple repos - specify the repo: cmt back $n <repo>" >&2
+            return 2
+        fi
+        found="$line"
+    done
+    [[ -n "$found" ]] && printf '%s\n' "$found"
+}
+
+cmd_back() {
+    local n="${1:?usage: cmt back <N> [repo]}" repo_arg="${2:-}"
+    local line repo hash desc safety
+    line="$(find_line "$n" "$repo_arg")" || return 1
+    [[ -n "$line" ]] || { echo "no checkpoint $n (see: cmt list)" >&2; return 1; }
+    repo="$(printf '%s' "$line" | cut -d'|' -f3)"
+    hash="$(printf '%s' "$line" | cut -d'|' -f4)"
+    desc="$(printf '%s' "$line" | cut -d'|' -f5)"
+    safety="$(cmd_done "$repo" "before rollback to $n")"
+    git -C "$repo" reset --hard "$hash" 2>&1 | tail -1
+    echo "rollback: $repo -> cmt $n ($desc)"
+    echo "safety: $safety (current state saved)"
+}
+
+cmd_list() {
+    local repo="${1:-}" d
+    [[ -n "$repo" ]] || repo="$(current_repo)"
+    if [[ -n "$repo" ]]; then
+        repo="$(resolve "$repo")"
+        d="$(ensure_state "$repo")"
+        [[ -s "$d/ledger" ]] || { echo "no checkpoints yet: $repo" >&2; return 1; }
+        tail -20 "$d/ledger"
+        return 0
+    fi
+    local f
+    for f in "$STATE_ROOT"/repos/*/ledger; do
+        [[ -f "$f" ]] || continue
+        printf '== %s ==\n' "$(cat "$(dirname "$f")/path" 2>/dev/null)"
+        tail -5 "$f"
+    done
+}
+
+case "${1:-}" in
+    done) shift; cmd_done "$@" ;;
+    back) shift; cmd_back "$@" ;;
+    list) shift; cmd_list "$@" ;;
+    *) echo "usage: cmt done <repo> <desc> | cmt back <N> [repo] | cmt list [repo]" >&2; exit 1 ;;
+esac
